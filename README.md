@@ -58,8 +58,9 @@ Once the daemon is running, install the app on your phone, open the admin panel 
 
 ## Daemon
 
-Each snippet installs the latest release and starts the daemon as a user service. They are
-bash: in fish, run them through `bash -c '…'` or from a bash shell.
+Each snippet installs the latest release and starts the daemon as a user service. Running one
+again upgrades an existing install and restarts the daemon so the new binary takes effect. They
+are bash: in fish, run them through `bash -c '…'` or from a bash shell.
 
 <details>
 <summary>Debian / Ubuntu (.deb)</summary>
@@ -69,7 +70,7 @@ v=$(curl -fsSL https://api.github.com/repos/andunieee/grassline/releases/latest 
 curl -fLO "https://github.com/andunieee/grassline/releases/download/v$v/grasslined_${v}_$(dpkg --print-architecture).deb"
 sudo apt install "./grasslined_${v}_$(dpkg --print-architecture).deb"
 systemctl --user daemon-reload
-systemctl --user enable --now grasslined
+systemctl --user enable grasslined && systemctl --user restart grasslined
 ```
 
 </details>
@@ -82,7 +83,7 @@ v=$(curl -fsSL https://api.github.com/repos/andunieee/grassline/releases/latest 
 curl -fLO "https://github.com/andunieee/grassline/releases/download/v$v/grasslined-$v-1.$(uname -m).rpm"
 sudo dnf install "./grasslined-$v-1.$(uname -m).rpm"   # openSUSE: sudo zypper --no-gpg-checks install "./grasslined-$v-1.$(uname -m).rpm"
 systemctl --user daemon-reload
-systemctl --user enable --now grasslined
+systemctl --user enable grasslined && systemctl --user restart grasslined
 ```
 
 </details>
@@ -95,7 +96,7 @@ v=$(curl -fsSL https://api.github.com/repos/andunieee/grassline/releases/latest 
 curl -fLO "https://github.com/andunieee/grassline/releases/download/v$v/grasslined-$v-1-$(uname -m).pkg.tar.zst"
 sudo pacman -U "./grasslined-$v-1-$(uname -m).pkg.tar.zst"
 systemctl --user daemon-reload
-systemctl --user enable --now grasslined
+systemctl --user enable grasslined && systemctl --user restart grasslined
 ```
 
 </details>
@@ -111,7 +112,7 @@ install -Dm755 "$name/grasslined" ~/.local/bin/grasslined
 install -Dm644 "$name/grasslined.service" ~/.config/systemd/user/grasslined.service
 rm -rf "$name"
 systemctl --user daemon-reload
-systemctl --user enable --now grasslined
+systemctl --user enable grasslined && systemctl --user restart grasslined
 ```
 
 </details>
