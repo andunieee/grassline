@@ -53,6 +53,8 @@ data class SessionInfo(
     val preview: String = "",
     /** The index of the agent's first unread message; opening the session reads it. */
     val unread: Int? = null,
+    /** The project's directory, which a new session in the same project is made in. */
+    val path: String = "",
 )
 
 /** The speech-to-text service the daemon set up for voice messages. */
@@ -96,6 +98,7 @@ private fun parseSession(it: JSONObject) = SessionInfo(
     it.optJSONArray("queue").map { q -> Queued(q.getString("id"), q.getString("text"), q.optBoolean("steering")) },
     it.optString("preview"),
     if (it.isNull("unread")) null else it.optInt("unread"),
+    it.optString("path"),
 )
 
 private fun parseTool(t: JSONObject) = ToolCall(

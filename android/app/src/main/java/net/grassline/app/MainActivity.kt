@@ -116,14 +116,28 @@ fun App(link: String?, onLinkUsed: () -> Unit) {
     var archive by remember { mutableStateOf(false) }
     // A session we just asked for opens once the daemon announces it.
     var waitingFor by remember { mutableStateOf<Set<String>?>(null) }
+    // The session the new one replaces; it closes once the new one is open.
+    var replacing by remember { mutableStateOf<String?>(null) }
     // Unless the daemon could not start it.
-    LaunchedEffect(state.error) { if (state.error != null) waitingFor = null }
+    LaunchedEffect(state.error) {
+        if (state.error != null) {
+            waitingFor = null
+            replacing = null
+        }
+    }
     LaunchedEffect(state.sessions, waitingFor) {
         val known = waitingFor ?: return@LaunchedEffect
         state.sessions.firstOrNull { it.id !in known }?.let {
             waitingFor = null
             RustBridge.open(it.id)
             current = it.id
+            replacing?.let { old ->
+                replacing = null
+                val previous = (state.sessions + state.archived.orEmpty()).firstOrNull { s -> s.id == old }
+                // Like leaving it: a voice message that is all it holds goes out before it closes.
+                val unsent = voiceBusy(old) && state.messages[old].isNullOrEmpty() && previous?.queue.isNullOrEmpty() == true
+                if (unsent) closeAfterVoice(old) else RustBridge.close(old)
+            }
         }
     }
     val session = (state.sessions + state.archived.orEmpty()).firstOrNull { it.id == current }
@@ -138,7 +152,17 @@ fun App(link: String?, onLinkUsed: () -> Unit) {
         }
         BackHandler(onBack = leave)
         // A fresh screen for each session, so what it remembers is that session's.
-        key(session.id) { ChatScreen(state, session, onBack = leave) }
+        key(session.id) {
+            ChatScreen(
+                state, session,
+                onBack = leave,
+                onNewSession = {
+                    waitingFor = state.sessions.map { it.id }.toSet()
+                    replacing = session.id
+                    RustBridge.create(session.path.ifEmpty { session.project }, session.provider)
+                },
+            )
+        }
     } else if (archive) {
         BackHandler { archive = false }
         ArchiveScreen(state, onOpen = open, onBack = { archive = false })
@@ -580,7 +604,7 @@ fun Swiped(label: String, onSwipe: () -> Unit, content: @Composable () -> Unit) 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit) {
+fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit, onNewSession: () -> Unit) {
     val messages = state.messages[session.id].orEmpty()
     var draft by remember { mutableStateOf("") }
     // A voice message goes out as text once it is transcribed.
@@ -641,6 +665,17 @@ fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit) {
                         Box {
                             IconButton({ topMenu = true }) { Icon(Icons.Filled.MoreVert, "Menu") }
                             DropdownMenu(topMenu, { topMenu = false }) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text("New session")
+                                            Text("In ${session.project}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline)
+                                        }
+                                    },
+                                    enabled = state.status == "connected",
+                                    onClick = { topMenu = false; onNewSession() },
+                                )
+                                HorizontalDivider()
                                 DropdownMenuItem(
                                     text = { Text("Open file") },
                                     enabled = state.status == "connected",

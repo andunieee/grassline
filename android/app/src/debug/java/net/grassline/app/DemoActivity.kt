@@ -19,8 +19,8 @@ class DemoActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize()) {
                     when (screen) {
                         "pair" -> PairScreen(AppState(status = "unpaired"), null, null, {}, {})
-                        "chat" -> ChatScreen(state, state.sessions[0]) {}
-                        "questions" -> ChatScreen(state, state.sessions[1]) {}
+                        "chat" -> ChatScreen(state, state.sessions[0], {}) {}
+                        "questions" -> ChatScreen(state, state.sessions[1], {}) {}
                         "archive" -> ArchiveScreen(state.copy(archived = state.sessions.drop(2)), {}) {}
                         "about" -> AboutScreen(state) {}
                         else -> SessionsScreen(state, {}, {}, {}, {}, { _, _ -> })
