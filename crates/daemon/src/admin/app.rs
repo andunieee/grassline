@@ -1,10 +1,11 @@
 //! The admin interface itself.
 
-use crate::config::{hostname, Config, SPEECH_PROVIDERS};
+use crate::config::{hostname, Config, Transcription, SPEECH_PROVIDERS};
 #[cfg(test)]
 use crate::core::random_hex;
 use crate::core::{now_ms, Core};
 use crate::local_speech::{find_model, DEFAULT_LOCAL_STT_MODEL, LOCAL_STT_MODELS};
+use crate::speech_check::{self, Verdict};
 use grassline_agents::ALL;
 use hypereffect::vtree::{
     self, badge, button, card, checkbox, column, image, input, list, notice, row, select, tab,
@@ -12,7 +13,7 @@ use hypereffect::vtree::{
 };
 use hypereffect::{cel, json, Action, App, Handler, Metadata, Outbox, Value};
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static CORE: OnceLock<Arc<Core>> = OnceLock::new();
 
@@ -22,6 +23,26 @@ pub fn install(core: Arc<Core>) {
 
 fn core() -> &'static Arc<Core> {
     CORE.get().expect("installed at startup")
+}
+
+/// How the last check of the remote speech settings went.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum CheckState {
+    #[default]
+    Idle,
+    Running,
+    Works(String),
+    Unsure(String),
+    Failed(String),
+}
+
+/// The speech check, shared with the thread that runs it.
+#[derive(Default)]
+struct Check {
+    /// Bumped when a check starts or the settings change, so an older one
+    /// finishing late is ignored.
+    id: u64,
+    state: CheckState,
 }
 
 #[derive(Default)]
@@ -38,6 +59,9 @@ pub struct Admin {
     view: Option<Node>,
     /// The local model downloads as they were last drawn.
     downloads: String,
+    check: Arc<Mutex<Check>>,
+    /// The check state the renderer was last given.
+    check_shown: CheckState,
 }
 
 fn sig(a: &Action, path: &str) -> String {
@@ -240,6 +264,9 @@ impl Admin {
 
     /// Sends what changed since the last time.
     fn render(&mut self, out: &mut Outbox) {
+        // Read before building: if the check finishes meanwhile, the tick
+        // that sees it will draw the result again.
+        let check = self.check_state();
         let tree = self.build();
         match &self.view {
             Some(old) => out.extend(vtree::diff(old, &tree)),
@@ -247,6 +274,7 @@ impl Admin {
         }
         self.view = Some(tree);
         self.shown = Self::sessions_snapshot();
+        self.check_shown = check;
     }
 
     /// The whole interface.
@@ -524,6 +552,30 @@ impl Admin {
                 .bind("stt_url")
                 .on_submit(Handler::action("set_stt_details"))
         });
+        let check = self.check_state();
+        let checking = check == CheckState::Running;
+        let checked = match &check {
+            CheckState::Idle => None,
+            CheckState::Running => Some(notice("stt-check-note").variant("warning").text(format!(
+                "Asking {} whether the key and model work…",
+                preset.map_or("the service", |p| p.label)
+            ))),
+            CheckState::Works(msg) => Some(
+                notice("stt-check-note")
+                    .variant("success")
+                    .text(msg.as_str()),
+            ),
+            CheckState::Unsure(msg) => Some(
+                notice("stt-check-note")
+                    .variant("warning")
+                    .text(msg.as_str()),
+            ),
+            CheckState::Failed(msg) => Some(
+                notice("stt-check-note")
+                    .variant("failure")
+                    .text(msg.as_str()),
+            ),
+        };
         let body = body
             .child(
                 input("stt-key")
@@ -557,12 +609,23 @@ impl Admin {
                             }
                             None => "needs a key".into(),
                         }),
-                    button("stt-save")
-                        .variant("primary")
-                        .label("Save")
-                        .on_press(Handler::action("set_stt_details")),
+                    row("stt-buttons").children([
+                        button("stt-check")
+                            .label(if checking { "Checking…" } else { "Check" })
+                            .disabled(checking)
+                            .on_press(Handler::action("check_stt")),
+                        button("stt-save")
+                            .variant("primary")
+                            .label("Save")
+                            .on_press(Handler::action("set_stt_details")),
+                    ]),
                 ]),
-            );
+            )
+            .child(caption(
+                "stt-check-help",
+                "Check asks the service which models the key above can use, without sending audio. Save applies it.",
+            ))
+            .children(checked);
         tab("tab-voice").label("Voice").child(body)
     }
 
@@ -705,6 +768,63 @@ impl Admin {
         });
         hypereffect::signals::merge_patch(&mut s, &Self::settings());
         s
+    }
+
+    /// The speech setting as the fields currently show it.
+    fn stt_details(a: &Action) -> Result<Transcription, String> {
+        let (key, model, url) = (sig(a, "stt_key"), sig(a, "stt_model"), sig(a, "stt_url"));
+        if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(format!("{url} is not an http(s) URL"));
+        }
+        Ok(Transcription {
+            provider: core().config().transcription.provider,
+            key,
+            model,
+            url,
+        })
+    }
+
+    fn save_stt_details(t: &Transcription) {
+        core().update_config(|c| {
+            c.transcription.key = t.key.clone();
+            c.transcription.model = t.model.clone();
+            c.transcription.url = t.url.clone();
+        });
+    }
+
+    fn check_state(&self) -> CheckState {
+        self.check.lock().unwrap().state.clone()
+    }
+
+    /// Forgets a result that no longer belongs to the fields on screen.
+    fn reset_check(&mut self) {
+        let mut check = self.check.lock().unwrap();
+        check.id += 1;
+        check.state = CheckState::Idle;
+        drop(check);
+        self.check_shown = CheckState::Idle;
+    }
+
+    /// Asks the service in a thread of its own; the tick redraws when it ends.
+    fn start_check(&mut self, details: Transcription) {
+        let id = {
+            let mut check = self.check.lock().unwrap();
+            check.id += 1;
+            check.state = CheckState::Running;
+            check.id
+        };
+        let check = self.check.clone();
+        std::thread::spawn(move || {
+            let state = match speech_check::check(&details) {
+                Verdict::Works(msg) => CheckState::Works(msg),
+                Verdict::Unsure(msg) => CheckState::Unsure(msg),
+                Verdict::Failed(msg) => CheckState::Failed(msg),
+            };
+            let mut check = check.lock().unwrap();
+            if check.id == id {
+                check.state = state;
+            }
+        });
     }
 
     fn ok(&mut self, msg: impl Into<String>) {
@@ -872,6 +992,7 @@ impl App for Admin {
                         c.transcription.model = DEFAULT_LOCAL_STT_MODEL.into();
                     }
                 });
+                self.reset_check();
             }
             "set_stt_model" => {
                 let id = sig(a, "local_model.value");
@@ -881,6 +1002,7 @@ impl App for Admin {
                     }
                     None => self.fail(format!("{id} is not a local speech model")),
                 }
+                self.reset_check();
             }
             "download_model" => {
                 if let Err(e) = core.speech.start_download(&payload) {
@@ -892,18 +1014,21 @@ impl App for Admin {
                 Err(e) => self.fail(e),
             },
             "set_stt_details" => {
-                let (key, model, url) = (sig(a, "stt_key"), sig(a, "stt_model"), sig(a, "stt_url"));
-                if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
-                    self.fail(format!("{url} is not an http(s) URL"));
-                } else {
-                    core.update_config(|c| {
-                        c.transcription.key = key;
-                        c.transcription.model = model;
-                        c.transcription.url = url;
-                    });
-                    self.flash("Saved");
+                match Self::stt_details(a) {
+                    Ok(details) => {
+                        Self::save_stt_details(&details);
+                        self.flash("Saved");
+                    }
+                    Err(e) => self.fail(e),
                 }
+                self.reset_check();
             }
+            "check_stt" => match Self::stt_details(a) {
+                // The check is about what is on screen, not only what is
+                // saved; Save still decides what the app will use.
+                Ok(details) => self.start_check(details),
+                Err(e) => self.fail(e),
+            },
             "stop" => core.stop(&payload),
             "delete" => core.delete_session(&payload),
             _ => return,
@@ -933,12 +1058,19 @@ impl App for Admin {
             self.downloads = downloads;
             self.render(out);
         }
+        if self.check_state() != self.check_shown {
+            self.render(out);
+        }
     }
 
     fn tick_interval(&self) -> Option<u32> {
-        // Sooner while a note is about to go away or a model is downloading.
+        // Sooner while a note is about to go away, a model is downloading or
+        // the speech setting is being checked.
         Some(
-            if self.note_until.is_some() || core().speech.downloading() {
+            if self.note_until.is_some()
+                || core().speech.downloading()
+                || self.check_state() == CheckState::Running
+            {
                 250
             } else {
                 2000
@@ -1005,6 +1137,9 @@ mod tests {
             Some(grassline_proto::Transcription::Remote { model, .. })
                 if model == "whisper-large-v3-turbo"
         ));
+        // The key can be checked against the service without a recording.
+        assert_eq!(l.client.attr("stt-check", "label"), Some(json!("Check")));
+        assert_eq!(l.client.attr("stt-check", "disabled"), Some(json!(false)));
 
         // The machine can be renamed, and an empty name goes back to the
         // hostname.
@@ -1052,7 +1187,10 @@ mod tests {
             l.client.attr("local-model-download", "label"),
             Some(json!("Download 482 MB"))
         );
-        l.write("local_model", json!({ "value": "whisper-tiny-en", "loading": false }));
+        l.write(
+            "local_model",
+            json!({ "value": "whisper-tiny-en", "loading": false }),
+        );
         assert!(l.trigger("local-model", "onChange"));
         assert_eq!(
             l.client.attr("local-model-card", "title"),

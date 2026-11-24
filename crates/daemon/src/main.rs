@@ -10,6 +10,7 @@ mod hyperb;
 mod iroh;
 mod lines;
 mod local_speech;
+mod speech_check;
 
 use clap::Parser;
 use hyperb::Identity;
