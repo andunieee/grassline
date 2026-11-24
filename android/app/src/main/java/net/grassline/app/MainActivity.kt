@@ -418,8 +418,11 @@ fun SessionsScreen(state: AppState, onOpen: (SessionInfo) -> Unit, onArchive: ()
                     Text("The daemon does not let this phone in: ${state.reason ?: "refused"}. Pair it again from the menu at the top left.")
                 }
             } else if (state.sessions.isEmpty()) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("No sessions yet.")
+                // Only the daemon can say it has none; until it connects, we don't know.
+                if (state.status == "connected") {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("No sessions yet.")
+                    }
                 }
             } else {
                 SessionList(state.sessions, "Archive", onOpen, { RustBridge.archive(it.id, true) }, { RustBridge.delete(it.id) })
