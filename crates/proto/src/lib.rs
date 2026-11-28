@@ -508,8 +508,9 @@ pub enum ServerMsg {
     },
 }
 
-/// How long a voice message may be, in seconds. Keep this in sync with
-/// `MAX_VOICE_MINUTES` in the Android app.
+/// How long one transcription request may be, in seconds. The app records
+/// for as long as the user speaks and sends it in parts of
+/// `VOICE_PART_MINUTES`, which must stay under this.
 pub const MAX_VOICE_SECONDS: usize = 15 * 60;
 
 /// The most audio a single voice message may carry, in bytes: [`MAX_VOICE_SECONDS`]

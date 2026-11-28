@@ -33,6 +33,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,6 +64,19 @@ class MainActivity : ComponentActivity() {
 
     private fun pairingLink(intent: Intent?): String? =
         intent?.takeIf { it.action == Intent.ACTION_VIEW }?.dataString?.takeIf { it.startsWith("grassline:") }
+}
+
+/** Leaves session [id], which has nothing in it when [empty]: the daemon deletes those. */
+fun leaveSession(context: android.content.Context, id: String, empty: Boolean) {
+    when {
+        !empty -> RustBridge.close(id)
+        // A voice message that is still uploading is not a message yet:
+        // closing would delete the session before it is sent, so it closes after.
+        voiceBusy(id) -> closeAfterVoice(id)
+        // One that was not sent stays with its session, which stays too, to send it later.
+        voiceHeld(context, id) -> {}
+        else -> RustBridge.close(id)
+    }
 }
 
 fun deviceName(): String = Build.MODEL ?: "Android"
@@ -111,6 +125,7 @@ fun App(link: String?, onLinkUsed: () -> Unit) {
         PairScreen(state, link, back, onLinkUsed, onAbout = { about = true })
         return
     }
+    val context = LocalContext.current
     var current by remember { mutableStateOf<String?>(null) }
     // The archive is showing, under the open session if there is one.
     var archive by remember { mutableStateOf(false) }
@@ -134,9 +149,8 @@ fun App(link: String?, onLinkUsed: () -> Unit) {
             replacing?.let { old ->
                 replacing = null
                 val previous = (state.sessions + state.archived.orEmpty()).firstOrNull { s -> s.id == old }
-                // Like leaving it: a voice message that is all it holds goes out before it closes.
-                val unsent = voiceBusy(old) && state.messages[old].isNullOrEmpty() && previous?.queue.isNullOrEmpty() == true
-                if (unsent) closeAfterVoice(old) else RustBridge.close(old)
+                // Like leaving it.
+                leaveSession(context, old, state.messages[old].isNullOrEmpty() && previous?.queue.isNullOrEmpty() == true)
             }
         }
     }
@@ -144,10 +158,7 @@ fun App(link: String?, onLinkUsed: () -> Unit) {
     val open = { s: SessionInfo -> RustBridge.open(s.id); current = s.id }
     if (session != null) {
         val leave = {
-            // A voice message that is still uploading is not a message yet:
-            // closing an empty session would delete it before it is sent, so it closes after.
-            val unsent = voiceBusy(session.id) && state.messages[session.id].isNullOrEmpty() && session.queue.isEmpty()
-            if (unsent) closeAfterVoice(session.id) else RustBridge.close(session.id)
+            leaveSession(context, session.id, state.messages[session.id].isNullOrEmpty() && session.queue.isEmpty())
             current = null
         }
         BackHandler(onBack = leave)
@@ -611,7 +622,9 @@ fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit, onNewS
     val messages = state.messages[session.id].orEmpty()
     var draft by remember { mutableStateOf("") }
     // A voice message goes out as text once it is transcribed.
-    val voice = rememberVoice(session.id) { RustBridge.send(session.id, it) }
+    val voice = rememberVoice(session.id) { RustBridge.connected() && run { RustBridge.send(session.id, it); true } }
+    var discarding by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     var agentMenu by remember { mutableStateOf(false) }
     // The agent to switch to, once the user confirms.
     var switchTo by remember { mutableStateOf<String?>(null) }
@@ -735,24 +748,29 @@ fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit, onNewS
                         }
                     }
                 }
-                if (voice.phase == VoicePhase.Captured) {
-                    Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (voice.phase == VoicePhase.Saved) {
+                    Column(Modifier.fillMaxWidth().padding(8.dp)) {
                         Text(
-                            "Captured recording of ${voice.capturedMinutes} minutes",
-                            Modifier.weight(1f),
+                            "Recording of %d:%02d, not sent yet".format(voice.seconds / 60, voice.seconds % 60),
+                            Modifier.padding(horizontal = 8.dp),
                             style = MaterialTheme.typography.bodyMedium,
                         )
-                        TextButton(voice::discard) { Text("Discard") }
-                        Spacer(Modifier.width(8.dp))
-                        Button(
-                            onClick = { state.transcription?.let(voice::send) },
-                            enabled = state.status == "connected" && state.transcription != null,
-                        ) { Text("Send") }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                            TextButton({ discarding = true }) { Text("Discard") }
+                            TextButton({ voice.share(context) }) { Text("Share") }
+                            TextButton(voice.saveAs) { Text("Save") }
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                onClick = { state.transcription?.let(voice::send) },
+                                enabled = state.status == "connected" && state.transcription != null,
+                            ) { Text(if (voice.error == null) "Send" else "Retry") }
+                        }
                     }
                 } else {
                     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (voice.phase == VoicePhase.Recording) {
-                            IconButton(voice::cancel) { Icon(Icons.Filled.Close, "Cancel") }
+                            // Kept, to send, save or discard.
+                            IconButton(voice::stop) { Icon(Icons.Filled.Close, "Stop") }
                             RecordingTime(voice.started, Modifier.weight(1f))
                         } else {
                             OutlinedTextField(
@@ -772,11 +790,11 @@ fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit, onNewS
                         Spacer(Modifier.width(8.dp))
                         when {
                             voice.phase == VoicePhase.Recording -> Button(
-                                onClick = { state.transcription?.let(voice::finish) ?: voice.cancel() },
+                                onClick = { state.transcription?.let(voice::finish) ?: voice.stop() },
                                 enabled = state.status == "connected",
                             ) { Text("Send") }
-                            voice.phase == VoicePhase.Uploading -> BusyLabel("Uploading…")
-                            voice.phase == VoicePhase.Transcribing -> BusyLabel("Transcribing…")
+                            voice.phase == VoicePhase.Uploading -> BusyLabel("Uploading" + voice.progress.label())
+                            voice.phase == VoicePhase.Transcribing -> BusyLabel("Transcribing" + voice.progress.label())
                             // A voice message sent now waits in the queue.
                             session.running && draft.isBlank() -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 if (state.transcription != null) FilledTonalIconButton(voice::start) { Icon(Glyphs.Mic, "Record") }
@@ -848,7 +866,19 @@ fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit, onNewS
             dismissButton = { TextButton({ switchTo = null }) { Text("Cancel") } },
         )
     }
+    if (discarding) {
+        AlertDialog(
+            onDismissRequest = { discarding = false },
+            title = { Text("Discard the recording?") },
+            text = { Text("It is deleted from the phone and cannot be sent any more. Share or save it first to keep it.") },
+            confirmButton = { TextButton({ discarding = false; voice.discard() }) { Text("Discard") } },
+            dismissButton = { TextButton({ discarding = false }) { Text("Cancel") } },
+        )
+    }
 }
+
+/** Which part of a long recording is on its way, after "Uploading" or "Transcribing". */
+private fun Pair<Int, Int>?.label(): String = this?.let { (part, of) -> " $part/$of…" } ?: "…"
 
 /** A message waiting for the agent; tapping it offers to send it now, edit it or take it out. */
 @Composable

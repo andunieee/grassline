@@ -186,6 +186,15 @@ pub extern "system" fn Java_net_grassline_app_RustBridge_archived(
     controller().archived();
 }
 
+/// `connected(): Boolean`.
+#[no_mangle]
+pub extern "system" fn Java_net_grassline_app_RustBridge_connected(
+    _env: EnvUnowned<'_>,
+    _class: JClass,
+) -> jboolean {
+    controller().connected()
+}
+
 /// `refresh()`.
 #[no_mangle]
 pub extern "system" fn Java_net_grassline_app_RustBridge_refresh(

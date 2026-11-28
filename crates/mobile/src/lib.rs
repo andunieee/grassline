@@ -345,6 +345,11 @@ impl Controller {
         }
     }
 
+    /// Whether there is a connection to the daemon to send through.
+    pub fn connected(&self) -> bool {
+        self.shared.out.lock().unwrap().is_some()
+    }
+
     pub fn refresh(&self) {
         self.send(ClientMsg::Refresh);
     }

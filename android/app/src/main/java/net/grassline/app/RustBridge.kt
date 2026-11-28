@@ -21,6 +21,8 @@ object RustBridge {
     @JvmStatic external fun switchTo(endpoint: String)
     /** Forgets the daemon the app is on, and goes to another one if there is. */
     @JvmStatic external fun unpair()
+    /** Whether there is a connection to the daemon to send through. */
+    @JvmStatic external fun connected(): Boolean
     @JvmStatic external fun refresh()
     /** Sends a 16 kHz mono WAV to the daemon's local speech model; returns the text. */
     @JvmStatic external fun transcribe(audio: ByteArray): String?
