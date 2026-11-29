@@ -75,6 +75,8 @@ fun leaveSession(context: android.content.Context, id: String, empty: Boolean) {
         voiceBusy(id) -> closeAfterVoice(id)
         // One that was not sent stays with its session, which stays too, to send it later.
         voiceHeld(context, id) -> {}
+        // And so does a message typed and not sent.
+        draftHeld(context, id) -> {}
         else -> RustBridge.close(id)
     }
 }
@@ -552,6 +554,7 @@ fun ArchiveScreen(state: AppState, onOpen: (SessionInfo) -> Unit, onBack: () -> 
 fun SessionList(sessions: List<SessionInfo>, swipeLabel: String, onOpen: (SessionInfo) -> Unit, onSwipe: (SessionInfo) -> Unit, onDelete: (SessionInfo) -> Unit) {
     // The session a long press asks to delete.
     var deleting by remember { mutableStateOf<SessionInfo?>(null) }
+    val context = LocalContext.current
     LazyColumn(Modifier.fillMaxSize()) {
         items(sessions, key = { it.id }) { s ->
             Swiped(swipeLabel, { onSwipe(s) }) {
@@ -582,7 +585,7 @@ fun SessionList(sessions: List<SessionInfo>, swipeLabel: String, onOpen: (Sessio
             dismissButton = { TextButton({ deleting = null }) { Text("Cancel") } },
             confirmButton = {
                 TextButton(
-                    { deleting = null; onDelete(s) },
+                    { deleting = null; deleteDraft(context, s.id); onDelete(s) },
                     colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) { Text("Delete") }
             },
@@ -620,11 +623,13 @@ fun Swiped(label: String, onSwipe: () -> Unit, content: @Composable () -> Unit) 
 @Composable
 fun ChatScreen(state: AppState, session: SessionInfo, onBack: () -> Unit, onNewSession: () -> Unit) {
     val messages = state.messages[session.id].orEmpty()
-    var draft by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    // Kept on the phone until it is sent, so leaving the chat or the app does not lose it.
+    var draft by remember(session.id) { mutableStateOf(loadDraft(context, session.id)) }
+    LaunchedEffect(session.id, draft) { saveDraft(context, session.id, draft) }
     // A voice message goes out as text once it is transcribed.
     val voice = rememberVoice(session.id) { RustBridge.connected() && run { RustBridge.send(session.id, it); true } }
     var discarding by remember { mutableStateOf(false) }
-    val context = LocalContext.current
     var agentMenu by remember { mutableStateOf(false) }
     // The agent to switch to, once the user confirms.
     var switchTo by remember { mutableStateOf<String?>(null) }
